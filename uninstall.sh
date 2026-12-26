@@ -12,7 +12,7 @@ if [ "$(id -u)" -ne 0 ]; then
 fi
 
 if [ -f "$SERVICE_FILE" ]; then
-    grep -Fq '/opt/bjtu-autologin/autologin_v4.py' "$SERVICE_FILE" || exit 1
+    grep -Fq -e '/opt/bjtu-autologin/src/autologin.py' -e '/opt/bjtu-autologin/autologin_v4.py' "$SERVICE_FILE" || exit 1
     systemctl disable --now "$SERVICE_NAME"
 fi
 if grep -qx '# BJTU campus manager' /usr/local/bin/bjtu 2>/dev/null; then

@@ -13,7 +13,7 @@ Wi-Fi requires the matching IP/MAC/AC context for eportal authentication.
 Both transports bind to the selected adapter and verify external access.
 
 Installers: install.sh / uninstall.sh (Linux), install.bat / uninstall.bat
-(Windows).  Credentials come from credentials.json next to this script or the
+(Windows).  Credentials come from credentials.json in the installation directory or the
 BJTU_USER_ACCOUNT / BJTU_USER_PASSWORD environment variables.
 """
 
@@ -37,11 +37,11 @@ import time
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 # -I excludes the script directory. Load only the installed sibling modules.
-if __name__ == '__main__' and sys.flags.isolated:
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
+if __name__ == '__main__' and not getattr(sys, 'frozen', False):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from bjtu_config import Store, VERSION
-from bjtu_runtime import Reporter
+from src.core.config import Store, VERSION
+from src.core.runtime import Reporter
 
 IS_WINDOWS = os.name == 'nt'
 windows_native = None
@@ -49,7 +49,7 @@ if IS_WINDOWS:
     import ctypes
     from ctypes import wintypes
     try:
-        import bjtu_windows as windows_native
+        import src.core.windows as windows_native
     except (ImportError, OSError, AttributeError):
         pass  # Older standalone copies and systems without IP Helper use the CLI.
 else:
@@ -231,7 +231,7 @@ def portal_tls():
     ctx = ssl.create_default_context()
     # The gateways omit the issuing intermediate. Require a trusted root.
     ctx.verify_flags &= ~getattr(ssl, 'VERIFY_X509_PARTIAL_CHAIN', 0)
-    ctx.load_verify_locations(cafile=str(Path(__file__).with_name('bjtu-intermediate.pem')))
+    ctx.load_verify_locations(cafile=str(Path(__file__).parent / 'assets' / 'bjtu-intermediate.pem'))
     return ctx
 
 
@@ -652,6 +652,11 @@ class AutoLogin:
         self.adapters_cache = (0.0, None)
         self.native_wifi_retry = 0.0
         self.last_suspend = None
+        self.power = None
+        self.resume_count = 0
+        self.last_link = None
+        self.lan_present = False
+        self.other_wifi_present = False
         self.settle_until = 0.0
         self.address_deadline = None
         self.fast_probe_until = 0.0
@@ -683,17 +688,35 @@ class AutoLogin:
             log(message)
             self.notice_times[event] = now + 300
 
+    def power_transition(self):
+        return self.power is not None and (
+            self.power.suspended or self.power.resumes != self.resume_count)
+
     def check_resume(self, startup=False):
         previous = self.last_suspend
         current = suspended_seconds()
         if current is not None:
             self.last_suspend = current
         # A slow request or an NTP adjustment must not look like a wake.
-        if not startup and (previous is None or current is None or current - previous < 1):
+        slept = current - previous if previous is not None and current is not None else 0
+        if slept >= 1 and self.power and self.power.suspended:
+            # The sleep clock advanced even if the resume callback was lost.
+            self.power.suspended = False
+        count = self.power.resumes if self.power else 0
+        resumed = count != self.resume_count
+        self.resume_count = count
+        if not startup and not resumed and slept < 1:
             return
         now = time.monotonic()
         if IS_WINDOWS:
-            self.settle_until = now + CHECK_INTERVAL
+            delay = CHECK_INTERVAL if self.mode == 'auto' else 0
+            if not startup:
+                if self.last_link in ('wired', 'other'):
+                    delay = WIRED_ADDRESS_WAIT
+                elif self.last_link == 'wireless':
+                    delay = 0
+            self.settle_until = now + delay
+            self.lan_present = False
         self.fast_probe_until = now + WIRED_ADDRESS_WAIT
         if startup:
             return
@@ -702,7 +725,15 @@ class AutoLogin:
         self.native_wifi_retry = 0.0
         self.address_deadline = None
         self.next_probe = self.next_wifi_attempt = self.dhcp_wait = 0.0
-        self.current_key = self.return_key = self.wifi_request = None
+        self.current_key = self.return_key = None
+        # Only carry an accepted request across sleep for its remaining active
+        # lifetime. Never infer ownership from the SSID alone.
+        if self.wifi_request and IS_WINDOWS:
+            iface, deadline = self.wifi_request
+            remaining = min(WIFI_CONNECT_COOLDOWN, deadline - now + max(0, slept))
+            self.wifi_request = (iface, now + remaining) if remaining > 0 else None
+        else:
+            self.wifi_request = None
         self.wired_cache.clear()
         self.dns_cache.clear()
         self.heartbeat.clear()
@@ -966,6 +997,8 @@ class AutoLogin:
         if not self.auto_wifi or self.mode not in ('auto', 'wireless'):
             return
         if IS_WINDOWS:
+            if self.power_transition():
+                return False
             return run_command(['netsh', 'wlan', 'connect', 'name=' + TARGET_SSID,
                                 'interface=' + iface], timeout=12, success_only=True)
         if os.geteuid() != 0:
@@ -1010,7 +1043,7 @@ class AutoLogin:
                 if not wpa:
                     return False
                 cmd = [wpa, '-i', iface, 'disconnect']
-        if self.current_ssid(iface) != TARGET_SSID:
+        if self.current_ssid(iface) != TARGET_SSID or self.power_transition():
             return False
         if not run_command(cmd, success_only=True):
             return False
@@ -1085,6 +1118,8 @@ class AutoLogin:
             self.return_started = now
             self.return_check = now + 20
             return None
+        if self.power_transition():
+            return None
         self.managed_wifi = self.return_key = None
         if self.release_wifi(iface):
             log('校园有线两次验证通过，已断开自动连接的校园无线 ' + iface)
@@ -1096,7 +1131,17 @@ class AutoLogin:
         return path
 
     def choose_path(self):
+        if self.power_transition():
+            return None
         candidates = self.wired_candidates()
+        if IS_WINDOWS and self.mode == 'auto':
+            # A driver may disappear just before Windows reports suspend.
+            present = bool(candidates or self.has_other_gateway)
+            if present:
+                self.last_link = 'wired'
+            elif self.lan_present:
+                self.settle_until = max(self.settle_until, time.monotonic() + CHECK_INTERVAL)
+            self.lan_present = present
         if candidates:
             self.settle_until = 0.0
         elif self.mode == 'auto':
@@ -1152,6 +1197,13 @@ class AutoLogin:
             return None
         iface = wlan.get('iface')
         ssid = self.current_ssid(iface)
+        if IS_WINDOWS and not self.power_transition():
+            if ssid:
+                self.last_link = 'wireless' if ssid == TARGET_SSID else 'other'
+                self.other_wifi_present = ssid != TARGET_SSID
+            elif self.other_wifi_present and ssid == '':
+                self.other_wifi_present = False
+                self.settle_until = max(self.settle_until, time.monotonic() + CHECK_INTERVAL)
         if ssid != TARGET_SSID:
             self.dhcp_wait = 0.0
         if ssid is None or (not connect and ssid != TARGET_SSID):
@@ -1161,6 +1213,10 @@ class AutoLogin:
             return None
         if ssid != TARGET_SSID:
             now = time.monotonic()
+            if self.power_transition():
+                return None
+            if IS_WINDOWS and self.last_link == 'other' and now < self.settle_until:
+                return None
             if now >= self.next_wifi_attempt:
                 self.next_wifi_attempt = now + WIFI_CONNECT_COOLDOWN
                 self.notice('wifi', '尝试自动连接校园无线 ' + iface)
@@ -1409,6 +1465,8 @@ class AutoLogin:
             self.return_check = 0
             self.last_state = None
         if reroute:
+            self.last_link = None
+            self.lan_present = self.other_wifi_present = False
             # A previous policy never grants permission to drop the old interface.
             self.managed_wifi = self.wifi_request = self.address_deadline = None
             self.next_wifi_attempt = self.dhcp_wait = self.native_wifi_retry = 0
@@ -1426,10 +1484,23 @@ class AutoLogin:
         self.dns_cache.clear()
         self.next_probe = 0
 
-    def run(self, store=None):
+    def run(self, store=None, stop_wait=None):
         if not singleton():
             log('统一认证脚本已有实例，本次退出')
             return 2
+        if IS_WINDOWS and windows_native is not None:
+            try:
+                self.power = windows_native.PowerEvents()
+            except (AttributeError, OSError):
+                log('无法订阅电源事件，使用休眠时钟检测唤醒')
+        try:
+            return self._run(store, stop_wait)
+        finally:
+            if self.power:
+                self.power.close()
+                self.power = None
+
+    def _run(self, store, stop_wait):
         reporter = Reporter(store) if store else None
         if reporter:
             reporter.publish('starting')
@@ -1445,6 +1516,13 @@ class AutoLogin:
             (VERSION, os.getpid(), 'windows' if IS_WINDOWS else 'linux'))
         revision = None
         starting = not once
+
+        def pause(seconds):
+            if stop_wait is not None:
+                return stop_wait(seconds)
+            time.sleep(seconds)
+            return False
+
         while True:
             try:
                 if reporter:
@@ -1467,7 +1545,8 @@ class AutoLogin:
                         self.notice('config', '配置或凭据不可用，暂停认证，修正后自动恢复')
                         if once:
                             return 2
-                        time.sleep(CHECK_INTERVAL)
+                        if pause(CHECK_INTERVAL):
+                            return 0
                         continue
                     if reporter.requested():
                         self.next_probe = 0
@@ -1476,6 +1555,10 @@ class AutoLogin:
                 self.check_resume(startup=starting)
                 starting = False
                 path = self.choose_path()
+                if self.power_transition():
+                    if pause(1):
+                        return 0
+                    continue
                 if not path:
                     self.login_verified = False
                     if reporter:
@@ -1484,7 +1567,8 @@ class AutoLogin:
                     self.current_key = None
                     if once:
                         return 3
-                    time.sleep(CHECK_INTERVAL)
+                    if pause(CHECK_INTERVAL):
+                        return 0
                     continue
                 key = path_key(path)
                 if key != self.current_key:
@@ -1503,7 +1587,8 @@ class AutoLogin:
                         reporter.publish()
                     if once:
                         return 3
-                    time.sleep(CHECK_INTERVAL)
+                    if pause(CHECK_INTERVAL):
+                        return 0
                     continue
                 status = self.probe_and_auth(path)
                 if reporter:
@@ -1515,7 +1600,8 @@ class AutoLogin:
                     self.heartbeat.pop(key, None)
                 if once:
                     return 0 if status == State.ONLINE else 4
-                time.sleep(CHECK_INTERVAL)
+                if pause(CHECK_INTERVAL):
+                    return 0
             except Exception as exc:
                 if reporter:
                     reporter.data['login_verified'] = False
@@ -1525,7 +1611,8 @@ class AutoLogin:
                 self.current_key = None
                 if once:
                     raise
-                time.sleep(ERROR_INTERVAL)
+                if pause(ERROR_INTERVAL):
+                    return 0
 
 
 if __name__ == '__main__':

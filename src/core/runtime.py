@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 import time
 
-from bjtu_config import VERSION, atomic_json, read_json
+from src.core.config import VERSION, atomic_json, read_json
 
 
 def process_stamp(pid):
@@ -20,6 +20,10 @@ def process_stamp(pid):
             return None
         handle = wintypes.HANDLE(h)
         try:
+            # An open handle can keep an exited process queryable after shutdown.
+            code = wintypes.DWORD()
+            if not kernel.GetExitCodeProcess(handle, ctypes.byref(code)) or code.value != 259:
+                return None
             times = [ctypes.c_ulonglong() for _ in range(4)]
             if kernel.GetProcessTimes(handle, *(ctypes.byref(t) for t in times)):
                 return str(times[0].value)

@@ -8,8 +8,8 @@ import re
 import sys
 import tempfile
 
-VERSION = '4.3.0-dev'
-HOME = Path(sys.executable if getattr(sys, 'frozen', False) else __file__).resolve().parent
+VERSION = '4.3.0'
+HOME = Path(sys.executable).resolve().parent if getattr(sys, 'frozen', False) else Path(__file__).resolve().parents[2]
 DEFAULTS = dict(mode='auto', wired_iface='', wlan_iface='', ssid='web.wlan.bjtu',
                 auto_connect_wifi=True, prefer_wired=True, force_wifi=False,
                 allow_logout=False, probe_interval=60, wired_prefixes=['172.'])

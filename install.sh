@@ -7,7 +7,7 @@ SOURCE_DIR="$(cd "$(dirname "$0")" && pwd)"
 APP_DIR=/opt/bjtu-autologin
 SERVICE_NAME="bjtu-autologin"
 SERVICE_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
-SCRIPT="${APP_DIR}/autologin_v4.py"
+SCRIPT="${APP_DIR}/src/autologin.py"
 WPA_CONF="/etc/wpa_supplicant/wpa_supplicant.conf"
 SSID="${BJTU_SSID:-web.wlan.bjtu}"
 
@@ -25,8 +25,10 @@ if (( $# > 1 )) || [[ $# == 1 && $1 != --repair ]]; then
     echo '用法 sudo bash install.sh [--repair]' >&2
     exit 2
 fi
-echo '[1/5] 检查系统和运行依赖'
-runtime=(autologin_v4.py bjtu_config.py bjtu_runtime.py bjtu.py bjtu_tui.py bjtu_terminal.py bjtu-intermediate.pem uninstall.sh)
+echo 'BJTU 校园网自动登录  /  Linux 安装'
+runtime=(src/autologin.py src/bjtu.py uninstall.sh src/__init__.py
+         src/core/config.py src/core/runtime.py src/core/manager.py
+         src/tui/menu.py src/tui/terminal.py src/assets/bjtu-intermediate.pem)
 for file in "${runtime[@]}"; do
     if [[ ! -f "$SOURCE_DIR/$file" ]]; then
         echo "[X] 缺少 $file"
@@ -85,7 +87,7 @@ if ! "$PYTHON_BIN" -I -c 'import sys, ssl; sys.exit(0 if sys.version_info >= (3,
     echo "[X] 需要支持 SSL 的 Python 3.7 或更高版本" >&2
     exit 1
 fi
-if ! "$PYTHON_BIN" -I -c 'import ssl, sys; ssl.create_default_context().load_verify_locations(sys.argv[1])' "$SOURCE_DIR/bjtu-intermediate.pem"; then
+if ! "$PYTHON_BIN" -I -c 'import ssl, sys; ssl.create_default_context().load_verify_locations(sys.argv[1])' "$SOURCE_DIR/src/assets/bjtu-intermediate.pem"; then
     echo "[X] 无法加载中间证书，未修改服务" >&2
     exit 1
 fi
@@ -119,7 +121,7 @@ fi
 
 # Never run a root service directly from a writable checkout.
 if [[ -L "$APP_DIR" || -L "$SERVICE_FILE" || -L "$APP_DIR/logs" ]] ||
-   { [[ -e "$SERVICE_FILE" ]] && ! grep -Fq " \"$SCRIPT\"" "$SERVICE_FILE"; }; then
+   { [[ -e "$SERVICE_FILE" ]] && ! grep -Fq -e " \"$SCRIPT\"" -e " \"$APP_DIR/autologin_v4.py\"" "$SERVICE_FILE"; }; then
     echo '[X] 安装路径或服务不属于当前程序' >&2
     exit 1
 fi
@@ -131,11 +133,15 @@ if has_cmd flock; then
     exec 9>/run/bjtu-autologin.install.lock
     flock -n 9 || { echo '[X] 已有安装程序正在运行' >&2; exit 1; }
 fi
-echo '[2/5] 检测网卡'
-"$PYTHON_BIN" -I -B "$SOURCE_DIR/bjtu.py" devices
 mkdir -p /usr/local/bin
 umask 077
-install -d -o root -g root -m 700 "$APP_DIR"
+for dir in "$APP_DIR" "$APP_DIR/src" "$APP_DIR/src"/{core,tui,assets}; do
+    if [[ -L "$dir" || ( -e "$dir" && ( ! -d "$dir" || $(stat -c %u "$dir") != 0 ) ) ]]; then
+        echo "[X] 安装目录异常 $dir" >&2
+        exit 1
+    fi
+    install -d -o root -g root -m 700 "$dir"
+done
 targets=("$SERVICE_FILE" "$CLI" "$APP_DIR"/{credentials.json,config.json,status.json,.config.lock,.recheck})
 for file in "${runtime[@]}"; do targets+=("$APP_DIR/$file"); done
 for path in "${targets[@]}"; do
@@ -148,9 +154,9 @@ active=0
 fresh=1
 if [[ -f "$SERVICE_FILE" ]]; then
     fresh=0
-    if [[ -t 0 && $# == 0 && -f "$APP_DIR/bjtu.py" ]]; then
+    if [[ -t 0 && $# == 0 && -f "$APP_DIR/src/bjtu.py" ]]; then
         rc=0
-        "$PYTHON_BIN" -I -B "$APP_DIR/bjtu.py" maintenance || rc=$?
+        "$PYTHON_BIN" -I -B "$APP_DIR/src/bjtu.py" maintenance || rc=$?
         if (( rc != 10 )); then exit "$rc"; fi
     fi
     if systemctl is-active --quiet "$SERVICE_NAME"; then active=1; fi
@@ -159,7 +165,6 @@ elif systemctl cat "$SERVICE_NAME" >/dev/null 2>&1; then
     exit 1
 fi
 
-echo '[3/5] 检查配置和凭据'
 backup=$(mktemp -d /opt/.bjtu-install.XXXXXXXX)
 changed=0
 finish_install() {
@@ -199,13 +204,13 @@ trap 'exit 130' INT TERM
 for file in config.json credentials.json; do
     if [[ -f "$APP_DIR/$file" ]]; then cp -p "$APP_DIR/$file" "$backup/"; fi
 done
-"$PYTHON_BIN" -I -B -c 'import sys; sys.path.insert(0,sys.argv[1]); from bjtu import Store, initialize; initialize(Store(sys.argv[2]))' "$SOURCE_DIR" "$backup"
+"$PYTHON_BIN" -I -B -c 'import sys; sys.path.insert(0,sys.argv[1]); from src.bjtu import Store, initialize; initialize(Store(sys.argv[2]))' "$SOURCE_DIR" "$backup"
 unset BJTU_USER_ACCOUNT BJTU_USER_PASSWORD
 for i in "${!targets[@]}"; do
     if [[ -f "${targets[i]}" ]]; then cp -p -- "${targets[i]}" "$backup/$i"; fi
 done
 
-echo '[4/5] 部署并启动服务'
+echo '正在启动后台并检查网络…'
 changed=1
 if (( active )); then systemctl stop "$SERVICE_NAME"; fi
 for file in "${runtime[@]}"; do
@@ -217,7 +222,7 @@ done
 cat > "$CLI" <<SCRIPT
 #!/bin/sh
 # BJTU campus manager
-exec "$PYTHON_BIN" -I -B /opt/bjtu-autologin/bjtu.py "\$@"
+exec "$PYTHON_BIN" -I -B /opt/bjtu-autologin/src/bjtu.py "\$@"
 SCRIPT
 chmod 755 "$CLI"
 cat > "$SERVICE_FILE" <<EOF
@@ -241,12 +246,11 @@ EOF
 systemctl daemon-reload
 if (( fresh )); then systemctl enable "$SERVICE_NAME"; fi
 systemctl restart "$SERVICE_NAME"
-echo '[5/5] 确认后台和网络状态'
 "$CLI" verify
 systemctl is-active --quiet "$SERVICE_NAME"
 changed=0
 
-SSID=$("$PYTHON_BIN" -I -B -c 'import sys; sys.path.insert(0,sys.argv[1]); from bjtu_config import Store; v=Store().settings(); print(v["ssid"] if v["mode"]!="wired" and v["auto_connect_wifi"] else "")' "$APP_DIR")
+SSID=$("$PYTHON_BIN" -I -B -c 'import sys; sys.path.insert(0,sys.argv[1]); from src.core.config import Store; v=Store().settings(); print(v["ssid"] if v["mode"]!="wired" and v["auto_connect_wifi"] else "")' "$APP_DIR")
 if [[ -z "$SSID" ]]; then
     configure_nm=0
     configure_wpa=0
@@ -263,7 +267,6 @@ configure_nm_wifi() {
         [[ "$type" == 802-11-wireless || "$type" == wifi ]] || continue
         existing=$(nmcli -g 802-11-wireless.ssid connection show uuid "$uuid") || return 1
         if [[ "$existing" == "$SSID" ]]; then
-            echo "[OK] NetworkManager 已配置 $SSID，保持不变"
             return 0
         fi
     done <<< "$profiles"
@@ -272,13 +275,12 @@ configure_nm_wifi() {
 }
 
 if (( configure_nm )); then
-    configure_nm_wifi || echo "[!] 无法添加 NetworkManager 无线配置，请检查 nmcli" >&2
+    configure_nm_wifi >/dev/null || echo "[!] 无法添加 NetworkManager 无线配置，请检查 nmcli" >&2
 fi
 configure_wpa_wifi() (
     set -e
     if [[ -L "$WPA_CONF" ]]; then exit 1; fi
     if [[ -f "$WPA_CONF" ]] && grep -Fq "ssid=\"$SSID\"" "$WPA_CONF"; then
-        echo "[OK] 已有 $SSID 配置，保持不变"
         exit 0
     fi
     mkdir -p /etc/wpa_supplicant
@@ -302,7 +304,6 @@ network={
 }
 EOF
     mv -f -- "$tmp" "$WPA_CONF"
-    echo "[OK] 已向 $WPA_CONF 添加 $SSID"
 )
 if (( configure_wpa )); then
     set +e
@@ -312,7 +313,5 @@ if (( configure_wpa )); then
     if (( rc )); then echo '[!] 未添加无线配置，请检查 wpa_supplicant' >&2; fi
 fi
 
-echo "[OK] 已启动 $SERVICE_NAME"
-echo "     管理 sudo bjtu"
-echo "     日志 sudo bjtu logs"
-echo "     卸载 sudo bjtu uninstall"
+printf '\n安装完成，后台已启动\n'
+echo '  打开管理器    sudo bjtu'

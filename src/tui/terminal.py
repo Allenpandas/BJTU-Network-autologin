@@ -1,10 +1,12 @@
 """Minimal VT terminal driver for Windows Console and Linux/SSH."""
 from contextlib import contextmanager
+from contextvars import ContextVar
 import os
 import sys
 import time
 import unicodedata
 
+CLASSIC_CONSOLE = ContextVar('classic_console', default=False)
 ESC = '\x1b['
 RESET = ESC + '0m'
 KEYS = {'\r':'enter', '\n':'enter', '\t':'tab', '\x1b':'esc', '\x7f':'back',
@@ -114,6 +116,12 @@ def terminal():
             raise ValueError('请使用 Windows Terminal 或运行 bjtu status')
         restore = lambda: kernel.SetConsoleMode(handle, mode.value)
         read = win_key
+        # The same shell can be hosted by conhost or by a modern terminal.
+        kernel.GetConsoleWindow.restype = ctypes.c_void_p
+        window = ctypes.c_void_p(kernel.GetConsoleWindow())
+        name = ctypes.create_unicode_buffer(128)
+        ctypes.windll.user32.GetClassNameW(window, name, len(name))
+        classic = name.value == 'ConsoleWindowClass'
     else:
         import termios
         import tty
@@ -122,6 +130,8 @@ def terminal():
         tty.setcbreak(fd)
         restore = lambda: termios.tcsetattr(fd, termios.TCSADRAIN, old)
         read = posix_key
+        classic = False
+    token = CLASSIC_CONSOLE.set(classic)
     try:
         sys.stdout.write(ESC + '?1049h' + ESC + '?25l' + ESC + '2J')
         sys.stdout.flush()
@@ -131,4 +141,5 @@ def terminal():
             sys.stdout.write(RESET + ESC + '?25h' + ESC + '?1049l')
             sys.stdout.flush()
         finally:
+            CLASSIC_CONSOLE.reset(token)
             restore()

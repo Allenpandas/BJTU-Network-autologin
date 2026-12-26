@@ -1,13 +1,14 @@
 ﻿param(
-    [ValidateSet('install','start','stop','restart','enable','disable','uninstall')]
+    [ValidateSet('install','start','stop','restart','enable','disable','uninstall','startup')]
     [string]$Action = 'install',
     [switch]$Repair
 )
 $ErrorActionPreference = 'Stop'
-$AppDir = Split-Path -Parent $PSScriptRoot
+$AppDir = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $TaskName = 'BJTU-Autologin'
-$Script = Join-Path $AppDir 'autologin_v4.py'
-$Manager = Join-Path $AppDir 'bjtu.py'
+$Script = Join-Path $AppDir 'src\autologin.py'
+$Manager = Join-Path $AppDir 'src\bjtu.py'
+$LegacyArgs = '-I -B "' + (Join-Path $AppDir 'autologin_v4.py') + '"'
 $TaskArgs = '-I -B "' + $Script + '"'
 $userId = [Security.Principal.WindowsIdentity]::GetCurrent().Name
 
@@ -56,11 +57,11 @@ public static class BjtuEnvironment {
 function Register-BjtuCommand {
     if ($BinDir -match '[;%]') { throw '安装路径包含分号或百分号，无法安全注册命令。' }
     $entry = Join-Path $BinDir 'bjtu.cmd'
-    if (!(Test-Path -LiteralPath $entry -PathType Leaf)) { throw '缺少 windows\bin\bjtu.cmd' }
+    if (!(Test-Path -LiteralPath $entry -PathType Leaf)) { throw '缺少 src\windows\bin\bjtu.cmd' }
     & $entry --version | Out-Null
     if ($LASTEXITCODE -ne 0) { throw 'bjtu 命令无法启动，请检查 py.exe 或 python.exe 是否在 PATH 中。' }
     $other = Get-Command bjtu -All -ErrorAction SilentlyContinue | Where-Object {
-        $_.Source -ne $entry -and $_.Source -ne (Join-Path $AppDir 'bjtu.bat')
+        $_.Source -ne $entry
     }
     if ($other) { throw '已有其他同名 bjtu 命令，未修改 PATH。' }
     $raw = Read-UserPath
@@ -98,7 +99,7 @@ function Unregister-BjtuCommand {
 function Get-BjtuTask {
     $existing = Get-ScheduledTask -TaskName $TaskName -TaskPath '\' -ErrorAction SilentlyContinue
     if ($existing -and (@($existing.Actions).Count -ne 1 -or
-        $existing.Actions[0].Arguments -ne $TaskArgs -or
+        $existing.Actions[0].Arguments -notin @($TaskArgs, $LegacyArgs) -or
         $existing.Actions[0].WorkingDirectory -ne $AppDir -or
         $existing.Principal.RunLevel -ne 'Limited')) {
         throw '已存在其他目录或版本的 BJTU 任务，请先使用原安装目录管理该任务。'
@@ -110,7 +111,8 @@ function Test-BjtuWorker {
     # Task Scheduler can report Ready while pythonw still holds the singleton mutex.
     $workers = Get-CimInstance Win32_Process -Filter "Name='pythonw.exe'" -ErrorAction Stop
     foreach ($worker in $workers) {
-        if ($worker.CommandLine -and $worker.CommandLine.EndsWith(" $TaskArgs", [StringComparison]::OrdinalIgnoreCase)) {
+        if ($worker.CommandLine -and ($worker.CommandLine.EndsWith(" $TaskArgs", [StringComparison]::OrdinalIgnoreCase) -or
+            $worker.CommandLine.EndsWith(" $LegacyArgs", [StringComparison]::OrdinalIgnoreCase))) {
             return $true
         }
     }
@@ -162,13 +164,11 @@ $profilePath = [IO.Path]::GetTempFileName()
 try {
     [System.IO.File]::WriteAllText($profilePath, $profileXml, (New-Object System.Text.UTF8Encoding($false)))
     $null = & netsh wlan add profile filename="$profilePath" user=current 2>&1
-    if ($LASTEXITCODE -eq 0) {
-        Write-Host "[OK] 已添加 WiFi 配置 $Ssid（开放网络，由脚本按需连接）"
-    } else {
-        Write-Host "[!] 添加 WiFi 配置返回 $LASTEXITCODE（可能已存在或本机无无线网卡）"
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host '未能添加 WiFi 配置，需要时请手动连接校园 WiFi。'
     }
 } catch {
-    Write-Host '[!] 无法添加 WiFi 配置（本机可能没有无线网卡），继续'
+    Write-Host '未能添加 WiFi 配置，需要时请手动连接校园 WiFi。'
 } finally {
     Remove-Item -LiteralPath $profilePath -ErrorAction SilentlyContinue
 }
@@ -226,25 +226,28 @@ function Find-Pythonw {
 
 
 $task = Get-BjtuTask
+if ($Action -eq 'startup') {
+    if (!$task -or $task.State -eq 'Disabled' -or @($task.Triggers).Count -ne 1) { exit 1 }
+    if ($task.Triggers[0].Enabled) { 'enabled' } else { 'disabled' }
+    exit 0
+}
 if ($Action -eq 'install') {
-    Write-Host '[1/5] 检查 Python 和安装目录'
+    Write-Host 'BJTU 校园网自动登录  /  Windows 安装'
     $Pythonw = Find-Pythonw
     if (!$Pythonw) { throw '请先安装 Python 3.7 或更高版本' }
     $Python = Join-Path (Split-Path -Parent $Pythonw) 'python.exe'
-    foreach ($file in 'bjtu.bat','windows\bin\bjtu.cmd','bjtu.py','autologin_v4.py','bjtu_config.py','bjtu_runtime.py','bjtu_windows.py','bjtu_tui.py','bjtu_terminal.py','bjtu-intermediate.pem') {
+    foreach ($file in 'src\windows\bin\bjtu.cmd','src\bjtu.py','src\autologin.py','src\__init__.py',
+                      'src\core\config.py','src\core\runtime.py','src\core\windows.py','src\core\manager.py',
+                      'src\tui\menu.py','src\tui\terminal.py','src\assets\bjtu-intermediate.pem') {
         if (!(Test-Path -LiteralPath (Join-Path $AppDir $file) -PathType Leaf)) { throw "缺少 $file" }
     }
     if ($task -and !$Repair -and ![Console]::IsInputRedirected) {
         & $Python -I -B $Manager maintenance
         if ($LASTEXITCODE -ne 10) { exit $LASTEXITCODE }
     }
-    Write-Host '[2/5] 检测网卡'
-    & $Python -I -B $Manager devices
-    if ($LASTEXITCODE -ne 0) { throw '管理程序启动失败' }
-    Write-Host '[3/5] 检查配置和凭据'
     & $Python -I -B $Manager init
     if ($LASTEXITCODE -ne 0) { throw '初始化失败' }
-    Write-Host '[4/5] 配置当前用户登录任务'
+    Write-Host '正在启动后台并检查网络…'
     $wasRunning = $task -and $task.State -eq 'Running'
     $created = $false
     $replaced = $false
@@ -252,7 +255,7 @@ if ($Action -eq 'install') {
     if ($task) { Stop-BjtuTask }
     try {
         if ($task) {
-            if ($task.Actions[0].Execute -ne $Pythonw) {
+            if ($task.Actions[0].Execute -ne $Pythonw -or $task.Actions[0].Arguments -ne $TaskArgs) {
                 Set-ScheduledTask -TaskName $TaskName -TaskPath '\' -Action $job | Out-Null
                 $replaced = $true
             }
@@ -264,7 +267,6 @@ if ($Action -eq 'install') {
             $created = $true
         }
         Start-ScheduledTask -TaskName $TaskName -TaskPath '\'
-        Write-Host '[5/5] 确认后台和网络状态'
         & $Python -I -B $Manager verify
         if ($LASTEXITCODE -ne 0 -or (Get-BjtuTask).State -ne 'Running') {
             throw '后台未就绪，请检查 logs 目录及其他实例'
@@ -285,8 +287,9 @@ if ($Action -eq 'install') {
         throw $failure
     }
     try { Add-BjtuWirelessProfile } catch { Write-Warning '无线配置不可用，请按需手动连接。' }
-    Write-Host "[OK] 已在当前目录启动 $AppDir"
-    Write-Host "请重新打开 CMD 或 PowerShell，输入 bjtu 进入管理界面，输入 bjtu status 查看状态。"
+    Write-Host "`n安装完成，后台已启动"
+    Write-Host "  请保留安装目录  $AppDir"
+    Write-Host "  打开管理器      新开 CMD 或 PowerShell，输入 bjtu"
     exit 0
 }
 if (!$task) {

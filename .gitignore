@@ -14,4 +14,11 @@ logs/
 .config.json.*
 .status.json.*
 .config.lock
-/windows/.bjtu-path
+/src/windows/.bjtu-path
+/.venv-build/
+/build/
+/dist/
+
+/test/
+/tests/
+/TASKS.md

@@ -8,11 +8,11 @@ import subprocess
 import sys
 import time
 
-if __name__ == '__main__' and sys.flags.isolated:
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
+if __name__ == '__main__' and not getattr(sys, 'frozen', False):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from bjtu_config import Store, VERSION, parse_option, validate
-from bjtu_runtime import status
+from src.core.config import Store, VERSION, parse_option, validate
+from src.core.runtime import status
 
 
 def change_credentials(store, unattended=False):
@@ -21,8 +21,9 @@ def change_credentials(store, unattended=False):
         return
     if not sys.stdin.isatty():
         raise ValueError('请使用交互终端输入凭据')
-    account = input('学号 / 工号 > ')
-    password = getpass.getpass('密码（输入不回显）> ')
+    print('\n校园网账号')
+    account = input('  学号或工号 > ')
+    password = getpass.getpass('  密码（输入时不显示）> ')
     store.save_credentials(account, password)
 
 
@@ -32,20 +33,20 @@ def initialize(store):
         values = validate(dict(values, ssid=os.environ['BJTU_SSID']))
     if store.credentials.exists():
         store.load_credentials()
+        print("沿用已保存的校园网账号")
     else:
         change_credentials(store, unattended=True)
     if not store.config.exists():
         store.save_settings(values)
     store.log.parent.mkdir(mode=0o700, exist_ok=True)
-    print('配置和凭据已就绪')
 
 
 def devices():
     """Read physical interface names without associating, scanning or authenticating."""
     result = {'wired': [], 'wireless': []}
     if os.name == 'nt':
-        import bjtu_windows
-        for item in bjtu_windows.adapters():
+        import src.core.windows
+        for item in src.core.windows.adapters():
             result['wireless' if item['media'] else 'wired'].append(item['iface'])
     else:
         for path in Path('/sys/class/net').iterdir():
@@ -71,35 +72,42 @@ def describe_install(store, timeout=12):
                 raise ValueError('本目录的后台未就绪，请检查运行权限和其他实例')
             break
         time.sleep(.4)
-    print('[OK] 后台已加载配置及凭据')
     if state == 'online':
-        print('[OK] 已认证并验证外网' if data.get('login_verified') else
-              '[OK] 外网可用，未重新登录，尚未验证保存的账号密码')
+        result = '已认证，可以上网' if data.get('login_verified') else '可以上网，未重新登录，账号密码尚未验证'
     elif data.get('last_error') == 'credentials':
-        print('[!] 账号或密码错误，已暂停认证，请在管理界面修改凭据')
+        result = '账号或密码错误，已暂停登录。请在账号管理中修改'
     elif data.get('last_error') == 'account':
-        print('[!] 账号状态受限，后台已暂停重试')
+        result = '账号受限，已暂停重试'
     elif state == 'waiting':
-        print('[--] 等待校园网或地址分配，联网后自动检查')
+        result = '等待校园网连接，获取地址后自动检测'
     else:
-        print('[--] 暂未确认外网可用，后台会继续检查，请使用 status 或 logs 查看')
+        result = '暂未确认能否上网，后台会继续检测'
+    print('  网络    ' + result)
 
 
 def maintenance(store):
-    print('检测到已安装的 BJTU 校园网自动登录')
-    print('[1] 更新或修复   [2] 修改凭据   [3] 管理界面   [4] 卸载   [0] 退出')
+    print('''
+已安装 BJTU 校园网自动登录
+
+  [1] 更新或修复    保留账号和设置
+  [2] 修改账号      重新输入账号和密码
+  [3] 打开管理器    调整连接设置或管理后台
+  [4] 卸载程序      可选择保留数据
+
+  [0] 退出
+''')
     while True:
-        choice = input('请选择 > ').strip()
+        choice = input('请选择 0-4 > ').strip()
         if choice == '1':
             return 10  # The calling installer continues only on this explicit choice.
         if choice == '2':
             change_credentials(store)
-            print('凭据已更新')
+            print('账号和密码已更新')
         elif choice == '3':
-            from bjtu_tui import menu
+            from src.tui.menu import menu
             menu(store)
         elif choice == '4':
-            confirm = input('保留数据卸载输入 y，清除本程序数据输入 PURGE，其他输入取消 > ')
+            confirm = input('卸载并保留数据按 y，清除全部数据请输入 PURGE，回车取消 > ')
             if confirm in ('y','PURGE'):
                 service(store, 'uninstall')
                 if confirm == 'PURGE':
@@ -109,9 +117,38 @@ def maintenance(store):
         return 0
 
 
-def service(store, action):
+def startup_enabled(store):
+    """Return the persistent trigger state, independent of the running worker."""
+    if getattr(sys,'frozen',False):
+        from src.gui.portable import startup
+        return startup()
     if os.name == 'nt':
-        script = store.home / 'windows' / 'install.ps1'
+        cmd = ['powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File',
+               str(store.home / 'src' / 'windows' / 'install.ps1'), '-Action', 'startup']
+    elif store.home == Path('/opt/bjtu-autologin'):
+        cmd = ['systemctl', 'is-enabled', 'bjtu-autologin.service']
+    else:
+        return None
+    try:
+        result = subprocess.run(cmd, capture_output=True, timeout=10,
+                                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+    except (OSError, subprocess.SubprocessError):
+        return None
+    # systemctl returns nonzero for a disabled unit.
+    state = result.stdout.strip()
+    if state == b'enabled' and result.returncode == 0:
+        return True
+    if state == b'disabled':
+        return False
+    return None
+
+
+def service(store, action, quiet=False):
+    if getattr(sys,'frozen',False):
+        from src.gui.portable import service as portable_service
+        return portable_service(store,action)
+    if os.name == 'nt':
+        script = store.home / 'src' / 'windows' / 'install.ps1'
         cmd = ['powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File',
                str(script), '-Action', action]
     else:
@@ -121,7 +158,8 @@ def service(store, action):
             cmd = ['/bin/bash', str(store.home / 'uninstall.sh')]
         else:
             cmd = ['systemctl', action, 'bjtu-autologin.service']
-    subprocess.run(cmd, check=True, timeout=90)
+    subprocess.run(cmd, check=True, timeout=90, capture_output=quiet,
+                   creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0) if quiet else 0)
     if action in ('start', 'restart'):
         for _ in range(30):
             if status(store)['running']:
@@ -166,6 +204,11 @@ def execute(store, args):
     cmd = args.command
     if cmd == 'init':
         initialize(store)
+    elif cmd == 'update':
+        from src.core.manager import offline_package
+        package = offline_package(args.offline)
+        print(f'已选择 {package.name}，离线更新尚未启用，未安装。', file=sys.stderr)
+        return 3
     elif cmd == 'verify':
         describe_install(store)
     elif cmd == 'maintenance':
@@ -192,7 +235,7 @@ def execute(store, args):
             print('已保存。环境变量优先于文件配置。')
     elif cmd == 'passwd':
         change_credentials(store)
-        print('凭据已更新')
+        print('账号和密码已更新')
     elif cmd == 'check':
         request_check(store)
         print('已请求后台重新检测')
@@ -208,7 +251,7 @@ def execute(store, args):
                             (os.name != 'nt' and os.getenv('TERM') == 'dumb')):
         print(json.dumps(status(store), ensure_ascii=False, indent=2))
     else:
-        from bjtu_tui import menu
+        from src.tui.menu import menu
         menu(store, demo=args.demo)
 
 
@@ -222,6 +265,9 @@ def main(argv=None):
         commands.add_parser(command)
     commands.add_parser('logs').add_argument('-n', '--lines', type=int, default=20)
     commands.add_parser('uninstall').add_argument('--purge', action='store_true')
+    update = commands.add_parser('update', help='离线安装包（预留）')
+    update.add_argument('--offline', metavar='FILE', required=True,
+                        help='仅检查本地 .zip 或 .tar.gz 文件路径，不执行安装')
     config = commands.add_parser('config')
     config.add_argument('option', nargs='?')
     config.add_argument('value', nargs='?')

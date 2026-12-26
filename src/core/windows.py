@@ -78,6 +78,39 @@ def suspended_seconds():
     return None
 
 
+class PowerEvents:
+    """Keep the callback alive for exactly the worker lifetime."""
+    def __init__(self):
+        self.suspended = False
+        self.resumes = 0
+        callback = C.WINFUNCTYPE(U32, PTR, U32, PTR)
+
+        class Subscription(C.Structure):
+            _fields_ = [('callback', callback), ('context', PTR)]
+
+        power = C.WinDLL('powrprof.dll')
+        register = _function(power, 'PowerRegisterSuspendResumeNotification',
+                             U32, C.POINTER(Subscription), C.POINTER(PTR))
+        self.unregister = _function(power, 'PowerUnregisterSuspendResumeNotification', PTR)
+        self.subscription = Subscription(callback(self.receive), None)
+        self.handle = PTR()
+        _check(register(2, C.byref(self.subscription), C.byref(self.handle)))  # DEVICE_NOTIFY_CALLBACK
+
+    def receive(self, context, event, setting):
+        # No I/O or adapter queries from the Windows power callback.
+        if event == 4:  # PBT_APMSUSPEND
+            self.suspended = True
+        elif event == 18 or (event == 7 and self.suspended):  # automatic / interactive resume
+            self.resumes += 1
+            self.suspended = False
+        return 0
+
+    def close(self):
+        if self.handle:
+            _check(self.unregister(self.handle))
+            self.handle = None
+
+
 def _rows(query, row, *args):
     table = PTR()
     _check(query(*args, C.byref(table)))
